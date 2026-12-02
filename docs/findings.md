@@ -14,6 +14,8 @@ All Stage 3 runs check the **unmodified GA protocol** (`kubernetes v1.34.13` + `
 | `MC_S3_RWX_NodeInfeasible` | Multi-node RWX (`n1`, `n2`) + node-side infeasible error | 870 / 356 | **FAIL (`LivenessResizeCompletes`)** | **Finding 1 (Upstream bug candidate)**: PVC permanently stranded in `NodeResizeInfeasible` with `capacity == spec` |
 | `MC_S3_CSIRoundUp_CtrlOnly` | CSI `ControllerExpandVolume` rounds up `updatedSize > requested` (`NodeExpansionRequired=FALSE`) | 24 / 20 | **FAIL (`QuotaNeverUndercharges`)** | **Finding 2a (Upstream bug candidate)**: Permanent quota undercharge (`QuotaCharged < capacity == backendSize`) |
 | `MC_S3_CSIRoundUp_WithNode` | CSI `ControllerExpandVolume` rounds up `updatedSize > requested` (`NodeExpansionRequired=TRUE`) | 48 / 32 | **FAIL (`QuotaNeverUndercharges` + `LivenessResizeCompletes`)** | **Finding 2b (Upstream bug candidate)**: Quota undercharge + `capacity/fsSize < pvCap/backendSize` + **kubelet infinite `DSOW > ASOW` busy-loop** |
+| `MC_S3_CSIRoundUp_CtrlOnly_Loop` | Same as `MC_S3_CSIRoundUp_CtrlOnly`, checked only against `KubeletQuiesces` (no quota or `allocatedResources` invariant) | 31 / 25 | **FAIL (`KubeletQuiesces`)** | Finding 2 without the quota argument: `DSOW = pvCap = 3 > ASOW = 2` forever (kubelet busy-loop) |
+| `MC_S3_CSIRoundUp_WithNode_Loop` | Same as `MC_S3_CSIRoundUp_WithNode`, checked only against `KubeletQuiesces` | 69 / 43 | **FAIL (`KubeletQuiesces`)** | Same busy-loop with node expansion required |
 
 ---
 
@@ -100,3 +102,32 @@ Both Finding 1 and Finding 2 are straightforward to reproduce against a live `ki
    - `allocatedResources.storage == 2Gi` vs `pv.spec.capacity == 3Gi`,
    - `ResourceQuota` `used.requests.storage == 2Gi` while volume/capacity is `3Gi`,
    - With `node_expansion_required=true`: kubelet logs / apiserver audit showing continuous `GET PVC` / `ExpandInUseVolume` loop while `pvc.status.capacity` remains stuck at `2Gi`.
+
+## 5. Kubelet Quiescence (`KubeletQuiesces`), added after Stage 4
+
+Stage 4 measured the most serious effect of Findings 1 and 2 in a live
+cluster, a kubelet loop of ~10 PVC GETs per second per volume
+([repro-evidence.md §4](repro-evidence.md)), but no property of the model
+described it: the round-up configs were caught only by `QuotaNeverUndercharges`
+and the `allocatedResources >= capacity` clause of `NoShrinkBelowActual`.
+`KubeletQuiesces` closes that gap:
+
+```tla
+KubeletQuiesces ==
+    <>[] ((podRunning /\ pvc.spec <= MaxFeasibleSize) =>
+            \A n \in Nodes : kubeletDSOWSize[n] <= kubeletASOWSize[n])
+```
+
+It is checked in every config. All configs that passed still pass, including
+the node-only ones once the property is limited to feasible requests (an
+infeasible request legitimately keeps the kubelet retrying, under backoff).
+`MC_S3_RWX_NodeInfeasible` still fails, and the two `_Loop` configs show that
+CSI round-up alone, with no quota or `allocatedResources` invariant checked,
+leaves `DSOW = pv.spec.capacity > ASOW` forever.
+
+The model does not distinguish a retry under backoff from a hot loop; a
+violation means the kubelet never settles, and the live repro measures the
+rate (10 Hz for Findings 1 and 2, ~0.1 Hz for a genuine single-node failure).
+
+Model checking uses tla2tools v1.7.4 (TLC 2.19 of 08 August 2024), pinned by
+sha256 in [scripts/run-tlc.sh](../scripts/run-tlc.sh).

@@ -987,4 +987,22 @@ LivenessResizeCompletes ==
             /\ pvc.capacity = backendSize
             /\ (NodeExpansionRequired => \A n \in Nodes : fsSize[n] = backendSize))
 
+(*
+ * Kubelet quiescence:
+ * If the requested size is feasible, every node with the volume mounted must
+ * eventually stop seeing desired size > actual size. While DSOW > ASOW holds,
+ * the kubelet reconciler (actual_state_of_world.go:990) re-runs
+ * ExpandInUseVolume, and each run does a live GET of the PVC
+ * (operation_generator.go:2032). When that run returns without an error, no
+ * backoff applies, so the loop repeats every reconciler tick (~100 ms); in
+ * kind v1.34.11 this was measured at ~10 GET/s per volume
+ * (docs/repro-evidence.md, section 4).
+ *
+ * The model does not distinguish a retry under backoff from a hot loop, so a
+ * violation means "never settles"; the repro measures how fast.
+ *)
+KubeletQuiesces ==
+    <>[] ((podRunning /\ pvc.spec <= MaxFeasibleSize) =>
+            \A n \in Nodes : kubeletDSOWSize[n] <= kubeletASOWSize[n])
+
 =============================================================================

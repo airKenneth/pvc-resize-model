@@ -6,10 +6,23 @@ TLA2TOOLS="${TLA2TOOLS_JAR:-$ROOT_DIR/.tools/tla2tools.jar}"
 SPEC="$ROOT_DIR/spec/PVCResize.tla"
 WORKERS="${TLC_WORKERS:-auto}"
 
+# Pinned TLA+ tools: v1.7.4 (TLC 2.19 of 08 August 2024). Results in docs/
+# were produced with exactly this jar.
+TLA2TOOLS_VERSION="v1.7.4"
+TLA2TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+
 if [[ ! -f "$TLA2TOOLS" ]]; then
   echo "error: tla2tools.jar not found at $TLA2TOOLS" >&2
-  echo "Download it with: curl -fSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o $ROOT_DIR/.tools/tla2tools.jar" >&2
+  echo "Download it with: mkdir -p $ROOT_DIR/.tools && curl -fSL https://github.com/tlaplus/tlaplus/releases/download/$TLA2TOOLS_VERSION/tla2tools.jar -o $ROOT_DIR/.tools/tla2tools.jar" >&2
   exit 2
+fi
+
+actual_sha256="$(shasum -a 256 "$TLA2TOOLS" 2>/dev/null || sha256sum "$TLA2TOOLS")"
+actual_sha256="${actual_sha256%% *}"
+if [[ "$actual_sha256" != "$TLA2TOOLS_SHA256" ]]; then
+  echo "error: $TLA2TOOLS has sha256 $actual_sha256, expected $TLA2TOOLS_SHA256 (tla2tools $TLA2TOOLS_VERSION)" >&2
+  echo "Set TLA2TOOLS_ALLOW_ANY=1 to run with a different jar anyway." >&2
+  [[ "${TLA2TOOLS_ALLOW_ANY:-0}" == "1" ]] || exit 2
 fi
 
 run_one() {
@@ -90,4 +103,8 @@ else
   run_one "$ROOT_DIR/spec/MC_S3_RWX_NodeInfeasible.cfg" "fail" "Temporal properties were violated"
   run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_CtrlOnly.cfg" "fail" "Invariant QuotaNeverUndercharges is violated"
   run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_WithNode.cfg" "fail" "Invariant QuotaNeverUndercharges is violated"
+
+  # Stage 3: kubelet busy-loop from CSI round-up, without any quota or allocatedResources invariant
+  run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_CtrlOnly_Loop.cfg" "fail" "Temporal properties were violated"
+  run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_WithNode_Loop.cfg" "fail" "Temporal properties were violated"
 fi
