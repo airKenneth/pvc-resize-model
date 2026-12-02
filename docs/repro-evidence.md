@@ -165,3 +165,34 @@ What the controls establish:
 - C2 also shows that a single-node infeasible failure is retried forever by
   both controllers under backoff, including a fresh `ControllerExpandVolume`
   each round. That is outside the findings, and may be intended.
+
+---
+
+## 5. Side Effect: the Loop Uses Up the Kubelet's API Rate Limit
+
+[repro/control-rate-limit.sh](../repro/control-rate-limit.sh) puts N looping
+volumes on `pvc-repro-worker` (hostpath + proxy, +100Mi round-up,
+`NodeExpansionRequired=false`, all mounted by one pod), then measures over 30 s
+the API server's `GET pvc` rate, the kubelet's client-go rate limiter
+(`rest_client_rate_limiter_duration_seconds`), and the mean create → Ready
+time of 5 pause pods on that node and on `pvc-repro-worker2` as a control.
+The kubelet runs with the default `kubeAPIQPS=50`, `kubeAPIBurst=100`.
+
+| Looping volumes | `GET pvc` at API server | Kubelet requests | Mean rate limiter wait | Pod start, looping node | Pod start, control node |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0.0/s | 0.0/s | 0 ms | 1.00 s | 0.90 s |
+| 10 | 50.9/s | 50.9/s | 146 ms | 1.95 s | 1.06 s |
+| 40 | 51.0/s | 51.0/s | 745 ms | 4.54 s | 1.06 s |
+
+- **Load on the API server is capped.** Ten looping volumes would issue
+  ~100 GET/s; the kubelet's client-side limit holds them at its 50 QPS. More
+  volumes do not raise the rate.
+- **The cap is paid for by the kubelet's own work on that node.** Every
+  request the kubelet makes through its main client waits behind the loop,
+  and the wait grows with the number of looping volumes (≈ N / 50 s: 146 ms
+  at N=10, 745 ms at N=40). Pod startup on the node rose from 1.0 s to 2.0 s
+  and 4.5 s, while the control node stayed at ~1.0 s.
+- So a user who can resize PVCs on a rounding driver can slow the kubelet for
+  every pod on the nodes where those volumes are mounted, including other
+  tenants' pods. Not measured here: node heartbeats (which use a separate
+  client) and larger N.
