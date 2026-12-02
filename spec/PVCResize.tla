@@ -22,7 +22,12 @@ CONSTANTS
     NodeExpansionRequired,    \* BOOLEAN: whether CSI ControllerExpand sets nodeExpansionRequired
     DriverSupportsCtrlExpand, \* BOOLEAN: TRUE=csiResizer, FALSE=trivialResizer (node-only)
     OldKubelet,               \* BOOLEAN: TRUE models v1.31.0 kubelet (gate=false, #131402)
-    MaxUserOps                \* Bound on user spec updates so quiescent liveness is well-defined
+    MaxUserOps,               \* Bound on user spec updates so quiescent liveness is well-defined
+
+    \* --- Stage 2 Mutation switches (all disabled in baseline configs) ---
+    MutQuotaNoMax,            \* BOOLEAN: quota charges pvc.spec only, ignoring allocatedResources
+    MutSplitStatusPatch,      \* "None" | "KubeletFinish" | "ResizerStart": splits 1 status patch into 2
+    MutLowerAllocated         \* BOOLEAN: resizer picks pvc.spec instead of honoring allocatedResources
 
 ASSUME InitSize \in Sizes
 ASSUME MaxFeasibleSize \in Sizes
@@ -31,6 +36,9 @@ ASSUME NodeExpansionRequired \in BOOLEAN
 ASSUME DriverSupportsCtrlExpand \in BOOLEAN
 ASSUME OldKubelet \in BOOLEAN
 ASSUME MaxUserOps \in Nat
+ASSUME MutQuotaNoMax \in BOOLEAN
+ASSUME MutSplitStatusPatch \in {"None", "KubeletFinish", "ResizerStart"}
+ASSUME MutLowerAllocated \in BOOLEAN
 
 ResizeStatuses == {
     "None",                         \* Key "storage" absent from allocatedResourceStatuses
@@ -41,8 +49,8 @@ ResizeStatuses == {
     "NodeResizeInfeasible"
 }
 
-ResizerPhases == {"Idle", "CSICall", "UpdatePV", "UpdatePVC"}
-KubeletPhases == {"Idle", "NodeExpand", "Finish"}
+ResizerPhases == {"Idle", "MarkInProgress", "CSICall", "UpdatePV", "UpdatePVC"}
+KubeletPhases == {"Idle", "NodeExpand", "Finish", "FinishCap"}
 
 Max2(a, b) == IF a >= b THEN a ELSE b
 
@@ -143,8 +151,12 @@ Init ==
  *   pkg/quota/v1/evaluator/core/persistent_volume_claims.go:218-247
  *   getStorageUsage = max(pvc.spec.resources.requests["storage"],
  *                         pvc.status.allocatedResources["storage"])
+ *   When MutQuotaNoMax = TRUE (Stage 2 mutation), drops the max and charges
+ *   pvc.spec only (pre-KEP-1790 behavior).
  *)
-QuotaCharged == Max2(pvc.spec, pvc.allocated)
+QuotaCharged ==
+    IF MutQuotaNoMax THEN pvc.spec
+    ELSE Max2(pvc.spec, pvc.allocated)
 
 -----------------------------------------------------------------------------
 (*
@@ -214,25 +226,30 @@ ResizerShouldSkip ==
            /\ resizerPVC.condFSResizePending
 
 ResizerChosenSize ==
-    LET spec == resizerPVC.spec
-        alc  == resizerPVC.allocated
-        st   == resizerPVC.resizeStatus
-        pv   == resizerPVCap
-    IN  IF pv < spec THEN
-            CASE st = "NodeResizeInfeasible" ->
-                    IF alc /= 0 THEN alc ELSE spec
-              [] st \in {"NodeResizePending", "NodeResizeInProgress"} ->
-                    IF alc /= 0 THEN alc ELSE spec
-              [] st = "ControllerResizeInProgress" ->
-                    IF alc /= 0 THEN alc ELSE spec
-              [] OTHER -> spec  \* "None" or "ControllerResizeInfeasible"
-        ELSE \* pv >= spec
-            CASE st = "NodeResizeInfeasible" ->
-                    IF DriverSupportsCtrlExpand /\ alc /= 0 THEN alc ELSE spec
-              [] st \in {"ControllerResizeInProgress", "ControllerResizeInfeasible"} ->
-                    IF alc /= 0 THEN alc ELSE spec
-              [] OTHER ->  \* "None"
-                    IF alc /= 0 THEN alc ELSE spec
+    IF MutLowerAllocated THEN
+        \* Stage 2 mutation: ignore allocatedResources and always use pvc.spec,
+        \* allowing resizer to lower allocatedResources below a size already reached.
+        resizerPVC.spec
+    ELSE
+        LET spec == resizerPVC.spec
+            alc  == resizerPVC.allocated
+            st   == resizerPVC.resizeStatus
+            pv   == resizerPVCap
+        IN  IF pv < spec THEN
+                CASE st = "NodeResizeInfeasible" ->
+                        IF alc /= 0 THEN alc ELSE spec
+                  [] st \in {"NodeResizePending", "NodeResizeInProgress"} ->
+                        IF alc /= 0 THEN alc ELSE spec
+                  [] st = "ControllerResizeInProgress" ->
+                        IF alc /= 0 THEN alc ELSE spec
+                  [] OTHER -> spec  \* "None" or "ControllerResizeInfeasible"
+            ELSE \* pv >= spec
+                CASE st = "NodeResizeInfeasible" ->
+                        IF DriverSupportsCtrlExpand /\ alc /= 0 THEN alc ELSE spec
+                  [] st \in {"ControllerResizeInProgress", "ControllerResizeInfeasible"} ->
+                        IF alc /= 0 THEN alc ELSE spec
+                  [] OTHER ->  \* "None"
+                        IF alc /= 0 THEN alc ELSE spec
 
 (*
  * Write E1: external-resizer starts expandAndRecover and calls
@@ -241,6 +258,10 @@ ResizerChosenSize ==
  * Models slowSet gate (expand_and_recover.go:66,158-163): if the previous
  * attempt for the exact same size is already ControllerResizeInfeasible,
  * resizer skips retrying until user changes spec (so newSize /= allocated).
+ *
+ * When MutSplitStatusPatch = "ResizerStart" (Stage 2 mutation), E1 is split
+ * into two separate /status patches: first allocatedResources, then
+ * allocatedResourceStatuses (ResizerMarkInProgress).
  *)
 ResizerStart ==
     /\ resizerPhase = "Idle"
@@ -251,23 +272,60 @@ ResizerStart ==
                             /\ resizerPVC.allocated = newSize)
        IN  /\ ~inSlowSet
            /\ IF resizerPVCFresh THEN
-                  LET newPVC == [pvc EXCEPT
-                          !.allocated    = newSize,
-                          !.resizeStatus = IF updateStatus
-                                           THEN "ControllerResizeInProgress"
-                                           ELSE @
-                      ]
-                  IN  /\ pvc' = newPVC
-                      /\ resizerPVC' = newPVC
-                      /\ resizerPVCFresh' = TRUE
-                      /\ kubeletWorkFresh' = FALSE
-                      /\ resizerPhase' = "CSICall"
-                      /\ resizerTargetSize' = newSize
-                      /\ resizerResultSize' = 0
+                  IF MutSplitStatusPatch = "ResizerStart" /\ updateStatus THEN
+                      \* Stage 2 mutation: Patch 1 updates allocatedResources only
+                      LET newPVC == [pvc EXCEPT !.allocated = newSize]
+                      IN  /\ pvc' = newPVC
+                          /\ resizerPVC' = newPVC
+                          /\ resizerPVCFresh' = TRUE
+                          /\ kubeletWorkFresh' = FALSE
+                          /\ resizerPhase' = "MarkInProgress"
+                          /\ resizerTargetSize' = newSize
+                          /\ resizerResultSize' = 0
+                  ELSE
+                      LET newPVC == [pvc EXCEPT
+                              !.allocated    = newSize,
+                              !.resizeStatus = IF updateStatus
+                                               THEN "ControllerResizeInProgress"
+                                               ELSE @
+                          ]
+                      IN  /\ pvc' = newPVC
+                          /\ resizerPVC' = newPVC
+                          /\ resizerPVCFresh' = TRUE
+                          /\ kubeletWorkFresh' = FALSE
+                          /\ resizerPhase' = "CSICall"
+                          /\ resizerTargetSize' = newSize
+                          /\ resizerResultSize' = 0
               ELSE
                   \* 409 Conflict on RV-checked PatchClaim: abort reconcile
                   /\ UNCHANGED <<pvc, resizerPVC, resizerPVCFresh, kubeletWorkFresh,
                                  resizerPhase, resizerTargetSize, resizerResultSize>>
+    /\ UNCHANGED <<
+        pvCap, backendSize, fsSize, resizerPVCap,
+        kubeletDSOWSize, kubeletASOWSize, kubeletPhase, kubeletTargetSize, kubeletLegacyRun,
+        userOps
+       >>
+
+(*
+ * Stage 2 mutation (MutSplitStatusPatch = "ResizerStart"):
+ * Patch 2 of split E1 sets allocatedResourceStatuses = ControllerResizeInProgress.
+ *)
+ResizerMarkInProgress ==
+    /\ resizerPhase = "MarkInProgress"
+    /\ IF resizerPVCFresh THEN
+           LET newPVC == [pvc EXCEPT !.resizeStatus = "ControllerResizeInProgress"]
+           IN  /\ pvc' = newPVC
+               /\ resizerPVC' = newPVC
+               /\ resizerPVCFresh' = TRUE
+               /\ kubeletWorkFresh' = FALSE
+               /\ resizerPhase' = "CSICall"
+               /\ UNCHANGED <<resizerTargetSize, resizerResultSize>>
+       ELSE
+           \* 409 Conflict between Patch 1 and Patch 2: abort reconcile
+           /\ resizerPhase' = "Idle"
+           /\ resizerTargetSize' = 0
+           /\ resizerResultSize' = 0
+           /\ UNCHANGED <<pvc, resizerPVC, resizerPVCFresh, kubeletWorkFresh>>
     /\ UNCHANGED <<
         pvCap, backendSize, fsSize, resizerPVCap,
         kubeletDSOWSize, kubeletASOWSize, kubeletPhase, kubeletTargetSize, kubeletLegacyRun,
@@ -477,28 +535,69 @@ KubeletNodeExpandInfeasible ==
  *   - v1.34.13 resize_util.go:240-259: updates capacity AND deletes allocatedResourceStatuses["storage"]
  *   - v1.31.0 resize_util.go:215-237: updates capacity and clears conditions,
  *     but SKIPS deleting allocatedResourceStatuses["storage"] when gate=false! (#131402)
+ *   - When MutSplitStatusPatch = "KubeletFinish" (Stage 2 mutation), K3 is split
+ *     into two /status patches: Patch 1 clears resizeStatus, Patch 2 (KubeletFinishCap)
+ *     updates status.capacity.
  *)
 KubeletFinish ==
     /\ kubeletPhase = "Finish"
     /\ IF kubeletWorkFresh THEN
-           /\ IF kubeletLegacyRun THEN
-                  \* Write K3-old (v1.31.0, RecoverVolumeExpansionFailure=false)
-                  /\ pvc' = [pvc EXCEPT
-                         !.capacity            = Max2(@, kubeletTargetSize),
-                         !.condFSResizePending = FALSE
-                         \* BUG #131402: resizeStatus is NOT cleared!
-                     ]
-              ELSE
-                  \* Write K3 (v1.34.13, MarkNodeExpansionFinishedWithRecovery)
-                  /\ pvc' = [pvc EXCEPT
-                         !.capacity            = kubeletTargetSize,
-                         !.resizeStatus        = "None",
-                         !.condFSResizePending = FALSE
-                     ]
+           IF MutSplitStatusPatch = "KubeletFinish" /\ ~kubeletLegacyRun THEN
+               \* Stage 2 mutation: Patch 1 clears resizeStatus, leaving capacity untouched
+               /\ pvc' = [pvc EXCEPT
+                      !.resizeStatus        = "None",
+                      !.condFSResizePending = FALSE
+                  ]
+               /\ resizerPVCFresh' = FALSE
+               /\ kubeletPhase' = "FinishCap"
+               /\ kubeletWorkFresh' = TRUE
+               /\ UNCHANGED <<kubeletASOWSize, kubeletTargetSize, kubeletLegacyRun>>
+           ELSE
+               /\ IF kubeletLegacyRun THEN
+                      \* Write K3-old (v1.31.0, RecoverVolumeExpansionFailure=false)
+                      /\ pvc' = [pvc EXCEPT
+                             !.capacity            = Max2(@, kubeletTargetSize),
+                             !.condFSResizePending = FALSE
+                             \* BUG #131402: resizeStatus is NOT cleared!
+                         ]
+                  ELSE
+                      \* Write K3 (v1.34.13, MarkNodeExpansionFinishedWithRecovery)
+                      /\ pvc' = [pvc EXCEPT
+                             !.capacity            = kubeletTargetSize,
+                             !.resizeStatus        = "None",
+                             !.condFSResizePending = FALSE
+                         ]
+               /\ resizerPVCFresh' = FALSE
+               /\ kubeletASOWSize' = kubeletTargetSize
+               /\ kubeletPhase' = "Idle"
+               /\ kubeletWorkFresh' = FALSE
+               /\ kubeletTargetSize' = 0
+               /\ kubeletLegacyRun' = FALSE
+       ELSE
+           \* 409 Conflict on RV-checked PatchPVCStatus: do NOT advance ASOW, retry
+           /\ UNCHANGED <<pvc, resizerPVCFresh, kubeletASOWSize>>
+           /\ kubeletPhase' = "Idle"
+           /\ kubeletWorkFresh' = FALSE
+           /\ kubeletTargetSize' = 0
+           /\ kubeletLegacyRun' = FALSE
+    /\ UNCHANGED <<
+        pvCap, backendSize, fsSize,
+        resizerPVC, resizerPVCap, resizerPhase, resizerTargetSize, resizerResultSize,
+        kubeletDSOWSize, userOps
+       >>
+
+(*
+ * Stage 2 mutation (MutSplitStatusPatch = "KubeletFinish"):
+ * Patch 2 of split K3 updates status.capacity after resizeStatus was already cleared.
+ *)
+KubeletFinishCap ==
+    /\ kubeletPhase = "FinishCap"
+    /\ IF kubeletWorkFresh THEN
+           /\ pvc' = [pvc EXCEPT !.capacity = kubeletTargetSize]
            /\ resizerPVCFresh' = FALSE
            /\ kubeletASOWSize' = kubeletTargetSize
        ELSE
-           \* 409 Conflict on RV-checked PatchPVCStatus: do NOT advance ASOW, retry
+           \* 409 Conflict between Patch 1 and Patch 2
            /\ UNCHANGED <<pvc, resizerPVCFresh, kubeletASOWSize>>
     /\ kubeletPhase' = "Idle"
     /\ kubeletWorkFresh' = FALSE
@@ -513,6 +612,7 @@ KubeletFinish ==
 -----------------------------------------------------------------------------
 ResizerStep ==
     \/ ResizerStart
+    \/ ResizerMarkInProgress
     \/ ResizerCSISucceed
     \/ ResizerCSIInfeasible
     \/ ResizerUpdatePV
@@ -523,6 +623,7 @@ KubeletStep ==
     \/ KubeletNodeExpandSucceed
     \/ KubeletNodeExpandInfeasible
     \/ KubeletFinish
+    \/ KubeletFinishCap
 
 Next ==
     \/ \E s \in Sizes : UserUpdateSpec(s)

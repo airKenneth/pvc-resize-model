@@ -14,14 +14,15 @@ fi
 
 run_one() {
   local cfg="$1"
-  local expect="$2" # pass | fail
+  local expect="$2"        # pass | fail
+  local expect_regex="${3:-}"
   local name
   name="$(basename "$cfg" .cfg)"
   local metadir
   metadir="$(mktemp -d "${TMPDIR:-/tmp}/tlc-${name}.XXXXXX")"
   trap 'rm -rf "$metadir"' RETURN
 
-  echo "=== Running TLC: $name (expect: $expect) ==="
+  echo "=== Running TLC: $name (expect: $expect${expect_regex:+ / $expect_regex}) ==="
   local rc=0
   local output
   output="$(java -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
@@ -42,11 +43,16 @@ run_one() {
   else
     if [[ "$rc" -eq 0 ]]; then
       echo "$output"
-      echo "FAIL: $name expected counterexample (FAIL), but TLC PASSED" >&2
+      echo "FAIL: $name expected counterexample (FAIL), but TLC PASSED (mutation survived!)" >&2
+      return 1
+    fi
+    if [[ -n "$expect_regex" ]] && ! echo "$output" | grep -Eq "$expect_regex"; then
+      echo "$output"
+      echo "FAIL: $name failed, but did not match expected pattern: $expect_regex" >&2
       return 1
     fi
     echo "$output" | grep -E "Error:|Temporal properties were violated|Invariant .* is violated|states generated|Finished in" || true
-    echo "EXPECTED FAIL (calibrated counterexample found): $name"
+    echo "EXPECTED FAIL (counterexample matched): $name"
   fi
   rm -rf "$metadir"
   trap - RETURN
@@ -56,10 +62,20 @@ run_one() {
 if [[ $# -ge 1 ]]; then
   cfg="$1"
   expect="${2:-pass}"
-  run_one "$cfg" "$expect"
+  expect_regex="${3:-}"
+  run_one "$cfg" "$expect" "$expect_regex"
 else
+  # Stage 1: Baseline models (must PASS)
   run_one "$ROOT_DIR/spec/MC_Baseline.cfg" "pass"
   run_one "$ROOT_DIR/spec/MC_FeasibleShrink.cfg" "pass"
   run_one "$ROOT_DIR/spec/MC_NodeOnly.cfg" "pass"
-  run_one "$ROOT_DIR/spec/MC_OldKubelet.cfg" "fail"
+
+  # Stage 1: Calibration on known field bug (#131402 / version skew)
+  run_one "$ROOT_DIR/spec/MC_OldKubelet.cfg" "fail" "Temporal properties were violated"
+
+  # Stage 2: Mutations (each MUST produce a counterexample for its target property)
+  run_one "$ROOT_DIR/spec/MC_MutQuotaNoMax.cfg" "fail" "Invariant QuotaNeverUndercharges is violated"
+  run_one "$ROOT_DIR/spec/MC_MutSplitKubeletPatch.cfg" "fail" "Temporal properties were violated"
+  run_one "$ROOT_DIR/spec/MC_MutSplitResizerPatch.cfg" "fail" "Temporal properties were violated"
+  run_one "$ROOT_DIR/spec/MC_MutLowerAllocated.cfg" "fail" "Invariant (QuotaNeverUndercharges|NoShrinkBelowActual) is violated"
 fi
