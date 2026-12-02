@@ -33,6 +33,11 @@ kubectl rollout status statefulset/csi-hostpathplugin --timeout=180s
 kubectl rollout status deployment/rwx-repro-controller --timeout=180s
 kubectl rollout status daemonset/rwx-repro-node --timeout=180s
 
+if [[ "${SETUP_ONLY:-0}" == "1" ]]; then
+  echo "Cluster and drivers ready (SETUP_ONLY=1)."
+  exit 0
+fi
+
 echo "=== 5. Reproduce Finding #2a & #2b (CSI Round-Up) ==="
 "$ROOT_DIR/repro/repro-finding2-roundup.sh"
 

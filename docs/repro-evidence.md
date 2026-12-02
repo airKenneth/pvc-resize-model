@@ -111,3 +111,57 @@ ResourceQuota: used.requests.storage=200Mi hard=500Mi
 |---|---|---|
 | `kubernetes/kubernetes` | `RWX PVC permanently stranded in NodeResizeInfeasible (and 10 Hz kubelet loop) when second node fails NodeExpandVolume` | Guard `MarkNodeExpansionInfeasible` / `MarkNodeExpansionFailedCondition` in `pkg/volume/util/operationexecutor/node_expander.go:183-197` with `if !ne.pvcAlreadyUpdated`, and enforce `resourceVersion` CAS in `MarkNodeExpansionInfeasible` (`pkg/volume/util/resize_util.go:276`). |
 | `kubernetes-csi/external-resizer` | `ControllerExpandVolume capacity round-up leaves allocatedResources stale, causing ResourceQuota undercharge, capacity mismatch, and 10 Hz kubelet busy-loop` | Update `pvc.status.allocatedResources["storage"] = updatedSize` inside `markForPendingNodeExpansion` and `markOverallExpansionAsFinished` (`pkg/controller/resize_status.go:70-102, 163-197`) whenever `updatedSize > allocatedResources["storage"]`. |
+
+---
+
+## 4. Control Experiments for the Kubelet Busy-Loop
+
+[repro/control-busy-loop.sh](../repro/control-busy-loop.sh) runs each case alone
+on the same `kind` v1.34.11 cluster, lets it settle, and measures a 30 s window
+with two independent counters: the kubelet's
+`storage_operation_duration_seconds_count{operation_name="volume_fs_resize"}`
+on the pod's node, and the API server's
+`apiserver_request_total{resource="persistentvolumeclaims",subresource="",verb="GET"}`.
+The script issues no PVC GETs inside a window. Every PVC is RWO and expands
+`100Mi -> 200Mi` unless stated.
+
+```bash
+SETUP_ONLY=1 ./repro/run-all.sh
+./repro/control-busy-loop.sh            # or CASES="C4 F1" ./repro/control-busy-loop.sh
+```
+
+| Case | Setup | PVC after settling | `volume_fs_resize` | `GET pvc` |
+|---|---|---|---:|---:|
+| B0 | idle cluster | — | +0 (0.0/s) | +0 (0.0/s) |
+| C1 | rwx-repro driver, node expansion succeeds | `cap=200Mi`, status cleared | +0 (0.0/s) | +0 (0.0/s) |
+| C2 | rwx-repro driver, single node, `NodeExpandVolume` → `InvalidArgument` | `cap=100Mi`, cycling Pending ↔ Infeasible | +1 (0.0/s) | +2 (0.1/s) |
+| C3 | hostpath + proxy, **no round-up**, node expansion | `cap=200Mi`, `pv=200Mi`, status cleared | +0 (0.0/s) | +0 (0.0/s) |
+| C4 | hostpath + proxy, round-up +100Mi, node expansion (**Finding #2b**) | `cap=200Mi`, `pv=300Mi` | +301 (10.0/s) | +301 (10.0/s) |
+| C5 | hostpath + proxy, round-up +100Mi, controller-only (**Finding #2a**) | `cap=300Mi`, `pv=300Mi`, `alloc=200Mi` | +300 (10.0/s) | +300 (10.0/s) |
+| F1 | **Finding #1**: RWX, `worker2` succeeds, then `worker` fails | `cap=200Mi`, `NodeResizeInfeasible` | +299 (10.0/s) | +298 (9.9/s) |
+
+What the controls establish:
+
+- **The loop is not normal background activity.** An idle cluster (B0) and
+  successful expansions on both drivers (C1, C3) produce no operations and no
+  PVC GETs.
+- **Round-up is the cause in Finding #2.** C3 and C4 differ only in the proxy's
+  round-up; without it the same driver settles, with it the kubelet issues one
+  `volume_fs_resize` and one live `GET pvc` per reconcile tick (~100 ms),
+  whether or not node expansion is required (C4, C5).
+- **Each loop iteration is one API request.** In every looping case the two
+  counters move together (≈ 1 GET per operation), so the cost is about
+  10 GET/s per affected volume per node, indefinitely.
+- **`NodeResizeInfeasible` by itself does not cause the loop; the RWX race
+  does.** A genuine single-node failure (C2) never settles: the kubelet writes
+  `NodeResizeInfeasible`, the resizer sees `spec > capacity` and calls
+  `ControllerExpandVolume` again, the PVC returns to `NodeResizePending`, and
+  the kubelet retries under its exponential backoff (attempts at
+  18:17:52, :56, 18:18:01, :07, :15, :28, :48: 4–20 s apart and growing).
+  That is about 0.1 GET/s. In Finding #1 the other node has already set
+  `capacity == spec`, so the resizer drops the PVC, and the failed node's
+  precheck returns `(false, nil)`: no error, so no backoff, and the loop runs
+  at 10 Hz (F1).
+- C2 also shows that a single-node infeasible failure is retried forever by
+  both controllers under backoff, including a fresh `ControllerExpandVolume`
+  each round. That is outside the findings, and may be intended.
