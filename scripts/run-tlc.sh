@@ -43,7 +43,7 @@ run_one() {
   else
     if [[ "$rc" -eq 0 ]]; then
       echo "$output"
-      echo "FAIL: $name expected counterexample (FAIL), but TLC PASSED (mutation survived!)" >&2
+      echo "FAIL: $name expected counterexample (FAIL), but TLC PASSED" >&2
       return 1
     fi
     if [[ -n "$expect_regex" ]] && ! echo "$output" | grep -Eq "$expect_regex"; then
@@ -78,4 +78,16 @@ else
   run_one "$ROOT_DIR/spec/MC_MutSplitKubeletPatch.cfg" "fail" "Temporal properties were violated"
   run_one "$ROOT_DIR/spec/MC_MutSplitResizerPatch.cfg" "fail" "Temporal properties were violated"
   run_one "$ROOT_DIR/spec/MC_MutLowerAllocated.cfg" "fail" "Invariant (QuotaNeverUndercharges|NoShrinkBelowActual) is violated"
+
+  # Stage 3: Field perturbations verified safe & live (must PASS)
+  run_one "$ROOT_DIR/spec/MC_S3_Restarts.cfg" "pass"
+  run_one "$ROOT_DIR/spec/MC_S3_TransientCSI.cfg" "pass"
+  run_one "$ROOT_DIR/spec/MC_S3_NodeOnly_Faults.cfg" "pass"
+  run_one "$ROOT_DIR/spec/MC_S3_OfflineOnly.cfg" "pass"
+  run_one "$ROOT_DIR/spec/MC_S3_RWX_Clean.cfg" "pass"
+
+  # Stage 3: Upstream bug candidates discovered by TLC (see docs/findings.md)
+  run_one "$ROOT_DIR/spec/MC_S3_RWX_NodeInfeasible.cfg" "fail" "Temporal properties were violated"
+  run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_CtrlOnly.cfg" "fail" "Invariant QuotaNeverUndercharges is violated"
+  run_one "$ROOT_DIR/spec/MC_S3_CSIRoundUp_WithNode.cfg" "fail" "Invariant QuotaNeverUndercharges is violated"
 fi

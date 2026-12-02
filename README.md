@@ -11,5 +11,7 @@ arguments, such as quota taking `max(spec, allocatedResources)` and status
 changes going in one patch, are reasoned by hand in the KEP. This repository
 checks them by machine.
 
-Status: stage 0, reading the KEP and the controllers. The plan is in
-[docs/design.md](docs/design.md).
+Status: stage 3 complete (stages 0–3 verified via `./scripts/run-tlc.sh`;
+two upstream bug candidates documented in [docs/findings.md](docs/findings.md),
+ready for stage 4 reproduction in `kind`). See [docs/design.md](docs/design.md)
+and [docs/state-machine.md](docs/state-machine.md).
