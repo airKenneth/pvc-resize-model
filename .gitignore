@@ -2,3 +2,6 @@ states/
 .tools/
 *.out
 .DS_Store
+
+# submission attachment (regenerated from repro/ + docs/)
+pvc-resize-repro-*.zip

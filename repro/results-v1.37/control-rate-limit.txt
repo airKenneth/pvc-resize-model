@@ -1,0 +1,17 @@
+=== kubelet client limits on pvc-repro-worker ===
+kubeAPIQPS/kubeAPIBurst not set: defaults (50/100)
+=== hostpath proxy: +100Mi round-up, NodeExpansionRequired=false ===
+
+=== 0 looping volumes on pvc-repro-worker ===
+loops=0   GET pvc=   0.0/s  kubelet requests=   0.0/s  mean limiter wait=    0.0 ms  pod start: pvc-repro-worker=0.60s pvc-repro-worker2=0.58s
+
+=== 10 looping volumes on pvc-repro-worker ===
+loops=10  GET pvc=  50.9/s  kubelet requests=  50.9/s  mean limiter wait=  145.1 ms  pod start: pvc-repro-worker=1.62s pvc-repro-worker2=0.60s
+
+=== 40 looping volumes on pvc-repro-worker ===
+loops=40  GET pvc=  50.9/s  kubelet requests=  50.8/s  mean limiter wait=  744.1 ms  pod start: pvc-repro-worker=4.00s pvc-repro-worker2=0.87s
+
+=== Summary ===
+loops=0   GET pvc=   0.0/s  kubelet requests=   0.0/s  mean limiter wait=    0.0 ms  pod start: pvc-repro-worker=0.60s pvc-repro-worker2=0.58s
+loops=10  GET pvc=  50.9/s  kubelet requests=  50.9/s  mean limiter wait=  145.1 ms  pod start: pvc-repro-worker=1.62s pvc-repro-worker2=0.60s
+loops=40  GET pvc=  50.9/s  kubelet requests=  50.8/s  mean limiter wait=  744.1 ms  pod start: pvc-repro-worker=4.00s pvc-repro-worker2=0.87s

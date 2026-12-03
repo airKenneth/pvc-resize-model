@@ -1,0 +1,36 @@
+$ kubectl version
+Client Version: v1.36.1
+Kustomize Version: v5.8.1
+Server Version: v1.37.0
+
+$ kubectl get nodes -o wide
+NAME                      STATUS   ROLES           AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE                       KERNEL-VERSION             CONTAINER-RUNTIME
+pvc-repro-control-plane   Ready    control-plane   19m   v1.37.0   172.19.0.3    <none>        Debian GNU/Linux 13 (trixie)   6.12.76-linuxkit (arm64)   containerd://2.3.4
+pvc-repro-worker          Ready    <none>          18m   v1.37.0   172.19.0.4    <none>        Debian GNU/Linux 13 (trixie)   6.12.76-linuxkit (arm64)   containerd://2.3.4
+pvc-repro-worker2         Ready    <none>          18m   v1.37.0   172.19.0.2    <none>        Debian GNU/Linux 13 (trixie)   6.12.76-linuxkit (arm64)   containerd://2.3.4
+
+$ .tools/kind-v0.33.0 version
+kind v0.33.0 go1.26.7 darwin/arm64
+
+$ docker inspect --format "{{.Name}} {{.Config.Image}}" pvc-repro-control-plane pvc-repro-worker pvc-repro-worker2
+/pvc-repro-control-plane kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+/pvc-repro-worker kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+/pvc-repro-worker2 kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+
+$ kubectl get pods -o jsonpath (running csi-resizer images and imageIDs)
+csi-hostpathplugin-0
+registry.k8s.io/sig-storage/csi-resizer:v2.3.1 registry.k8s.io/sig-storage/csi-resizer@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc
+rwx-repro-controller-759d57c67-bhbtz
+registry.k8s.io/sig-storage/csi-resizer:v2.3.1 registry.k8s.io/sig-storage/csi-resizer@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc
+rwx-repro-node-cwd5m
+rwx-repro-node-kldlb
+
+$ shasum -a 256 .tools/kind-v0.33.0
+0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f  .tools/kind-v0.33.0
+
+$ curl -fLsS https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-darwin-arm64.sha256sum
+0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f  kind-darwin-arm64
+
+$ curl -fLsS https://registry.k8s.io/v2/sig-storage/csi-resizer/tags/list (v2.3.x tags)
+v2.3.0
+v2.3.1

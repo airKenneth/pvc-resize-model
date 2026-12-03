@@ -1,0 +1,53 @@
+=== Removing Stage 4 namespaces so only one case is live at a time ===
+
+=== B0: idle cluster ===
+B0  node=pvc-repro-worker   volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+
+=== C1: rwx-repro, RWO, node expansion succeeds on pvc-repro-worker2 ===
+spec=200Mi cap=200Mi alloc=200Mi status=
+  pv.capacity=200Mi
+C1  node=pvc-repro-worker2  volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+spec=200Mi cap=200Mi alloc=200Mi status=
+  pv.capacity=200Mi
+
+=== C2: rwx-repro, RWO, node expansion InvalidArgument on pvc-repro-worker (no second node) ===
+spec=200Mi cap=100Mi alloc=200Mi status=NodeResizePending
+  pv.capacity=200Mi
+C2  node=pvc-repro-worker   volume_fs_resize=+2     (0.1/s)  GET pvc=+2     (0.1/s)  window=30s
+spec=200Mi cap=100Mi alloc=200Mi status=NodeResizePending
+  pv.capacity=200Mi
+  NodeExpandVolume attempts (whole case, timestamps):
+ 19:18:47 19:18:52 19:18:57 19:19:03 19:19:11 19:19:23 19:19:43
+  ControllerExpandVolume calls (whole case, timestamps):
+ 19:18:43 19:18:47 19:18:52 19:18:57 19:19:03 19:19:11 19:19:23 19:19:43
+
+=== C3: hostpath+proxy, no round-up, node expansion required ===
+spec=200Mi cap=200Mi alloc=200Mi status=
+  pv.capacity=200Mi
+C3  node=pvc-repro-worker   volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+
+=== C4: hostpath+proxy, round-up +100Mi, node expansion required (Finding 2b) ===
+spec=200Mi cap=200Mi alloc=200Mi status=
+  pv.capacity=300Mi
+C4  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+301   (10.0/s)  window=30s
+
+=== C5: hostpath+proxy, round-up +100Mi, controller-only (Finding 2a) ===
+spec=200Mi cap=300Mi alloc=200Mi status=
+  pv.capacity=300Mi
+C5  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+300   (10.0/s)  window=30s
+
+=== F1: Finding #1 (RWX, worker2 succeeds, worker fails after) measured the same way ===
+spec=200Mi cap=200Mi alloc=200Mi status=NodeResizeInfeasible
+  pv.capacity=200Mi
+F1  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+300   (10.0/s)  window=30s
+spec=200Mi cap=200Mi alloc=200Mi status=NodeResizeInfeasible
+  pv.capacity=200Mi
+
+=== Summary ===
+B0  node=pvc-repro-worker   volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+C1  node=pvc-repro-worker2  volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+C2  node=pvc-repro-worker   volume_fs_resize=+2     (0.1/s)  GET pvc=+2     (0.1/s)  window=30s
+C3  node=pvc-repro-worker   volume_fs_resize=+0     (0.0/s)  GET pvc=+0     (0.0/s)  window=30s
+C4  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+301   (10.0/s)  window=30s
+C5  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+300   (10.0/s)  window=30s
+F1  node=pvc-repro-worker   volume_fs_resize=+300   (10.0/s)  GET pvc=+300   (10.0/s)  window=30s

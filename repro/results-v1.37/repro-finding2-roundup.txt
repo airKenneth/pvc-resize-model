@@ -1,0 +1,49 @@
+================================================================
+Finding #2a: CSI Round-Up (NodeExpansionRequired = false)
+================================================================
+partitioned roll out complete: 1 new pods have been updated...
+namespace/repro-f2a created
+resourcequota/storage-quota created
+persistentvolumeclaim/pvc-roundup-ctrlonly created
+pod/app created
+pod/app condition met
+--- Before expand (2a) ---
+spec=100Mi cap=100Mi alloc= status=
+quota.used=100Mi
+--- Expanding PVC 100Mi -> 200Mi (CSI rounds up +100Mi -> 300Mi, nodeExpansionRequired=false) ---
+persistentvolumeclaim/pvc-roundup-ctrlonly patched
+--- RESULT Finding #2a ---
+PVC: spec=200Mi capacity=300Mi allocatedResources=200Mi allocatedResourceStatuses= annotations={"kubectl.kubernetes.io/last-applied-configuration":"{\"apiVersion\":\"v1\",\"kind\":\"PersistentVolumeClaim\",\"metadata\":{\"annotations\":{},\"name\":\"pvc-roundup-ctrlonly\",\"namespace\":\"repro-f2a\"},\"spec\":{\"accessModes\":[\"ReadWriteOnce\"],\"resources\":{\"requests\":{\"storage\":\"100Mi\"}},\"storageClassName\":\"csi-hostpath-sc\"}}\n","pv.kubernetes.io/bind-completed":"yes","pv.kubernetes.io/bound-by-controller":"yes","volume.beta.kubernetes.io/storage-provisioner":"hostpath.csi.k8s.io","volume.kubernetes.io/node-expansion-not-required":"true","volume.kubernetes.io/storage-provisioner":"hostpath.csi.k8s.io"}
+PV:  capacity=300Mi
+ResourceQuota: used.requests.storage=200Mi hard=500Mi
+
+================================================================
+Finding #2b: CSI Round-Up (NodeExpansionRequired = true)
+================================================================
+statefulset.apps/csi-hostpathplugin env updated
+Waiting for partitioned roll out to finish: 0 out of 1 new pods have been updated...
+Waiting for 1 pods to be ready...
+Waiting for 1 pods to be ready...
+Waiting for 1 pods to be ready...
+partitioned roll out complete: 1 new pods have been updated...
+namespace/repro-f2b created
+resourcequota/storage-quota created
+persistentvolumeclaim/pvc-roundup-node created
+pod/app created
+pod/app condition met
+--- Expanding PVC 100Mi -> 200Mi (CSI rounds up +100Mi -> 300Mi, nodeExpansionRequired=true) ---
+persistentvolumeclaim/pvc-roundup-node patched
+pod/app annotated
+--- RESULT Finding #2b (after kubelet NodeExpandVolume) ---
+PVC: spec=200Mi capacity=200Mi allocatedResources=200Mi allocatedResourceStatuses=
+PV:  capacity=300Mi
+ResourceQuota: used.requests.storage=200Mi hard=500Mi
+--- Kubelet volume_fs_resize metric delta over 5s (proving ~10Hz busy-loop per PVC) ---
+storage_operation_duration_seconds_count{migrated="false",operation_name="volume_fs_resize",status="success",volume_plugin="kubernetes.io/csi:hostpath.csi.k8s.io"} 75
+storage_operation_duration_seconds_count{migrated="false",operation_name="volume_fs_resize",status="success",volume_plugin="kubernetes.io/csi:hostpath.csi.k8s.io"} 125
+--- csi-proxy logs (last 15 lines) ---
+2026/12/02 19:15:06 csi-proxy listening on unix:///csi/proxy.sock -> forwarding to unix:///csi/csi.sock
+2026/12/02 19:15:12 [proxy] ControllerExpandVolume vol=af9f23db-ee84-11f1-84a3-3aad73863fa9 req=209715200 -> rounded=314572800
+2026/12/02 19:15:12 [proxy] ControllerExpandVolume vol=af9f23db-ee84-11f1-84a3-3aad73863fa9 resp.CapacityBytes=314572800 resp.NodeExpansionRequired=true
+2026/12/02 19:15:13 [proxy] NodeExpandVolume vol=af9f23db-ee84-11f1-84a3-3aad73863fa9 reqBytes=209715200 path=/var/lib/kubelet/pods/46d2c7af-ce88-4c01-b84e-fbdb16252188/volumes/kubernetes.io~csi/pvc-0ac9b0e5-2746-4e27-8f54-4ddf9e27a0fc/mount
+2026/12/02 19:15:13 [proxy] NodeExpandVolume vol=af9f23db-ee84-11f1-84a3-3aad73863fa9 respBytes=0 err=<nil>

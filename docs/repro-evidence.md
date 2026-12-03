@@ -196,3 +196,112 @@ The kubelet runs with the default `kubeAPIQPS=50`, `kubeAPIBurst=100`.
   every pod on the nodes where those volumes are mounted, including other
   tenants' pods. Not measured here: node heartbeats (which use a separate
   client) and larger N.
+
+---
+
+## 6. Rerun on Kubernetes v1.37.0
+
+### Environment and execution (2026-12-02)
+
+- Cluster: 3-node `kind` **v0.33.0** (`darwin/arm64`), named `pvc-repro`.
+  The binary's SHA-256 was verified against the official
+  [kind v0.33.0 release asset](https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-darwin-arm64.sha256sum)
+  before making it executable:
+  `0c8c7dbe5e23594a198b786c4bc13dacc101fa6196b0cb0b23a1ca44e61f4b4f`.
+- All three nodes use
+  `kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5`.
+  `kubectl version` reports **Server Version: v1.37.0**, and
+  `kubectl get nodes -o wide` reports **v1.37.0** for all three kubelets
+  (`containerd://2.3.4`, Debian GNU/Linux 13, arm64).
+- Both resizer sidecars use
+  `registry.k8s.io/sig-storage/csi-resizer:v2.3.1`, the latest stable v2.3.x
+  patch listed by the registry and the
+  [external-resizer releases](https://github.com/kubernetes-csi/external-resizer/releases/tag/v2.3.1)
+  when checked. The running image ID is
+  `registry.k8s.io/sig-storage/csi-resizer@sha256:d5b040c2f6ffb25127169feeb845aaf1fa3279e510d71fbebe386b5becc625cc`.
+  The hostpath driver, proxy, and other sidecar versions are unchanged from
+  the original environment above.
+- No kind clusters existed at the start, so no existing cluster was deleted.
+  Setup and all three test scripts succeeded without script changes or
+  compatibility fixes. The setup script still prints its old, hard-coded
+  `v1.34.11` banner; the pinned node images and live version checks above
+  establish the actual version used.
+
+Run from the repository root, in this order (no tests run in parallel),
+with the default measurement windows and case counts:
+
+```bash
+KIND_BIN=$PWD/.tools/kind-v0.33.0 SETUP_ONLY=1 ./repro/run-all.sh
+./repro/repro-finding2-roundup.sh
+./repro/control-busy-loop.sh
+./repro/control-rate-limit.sh
+kubectl version
+kubectl get nodes -o wide
+```
+
+Raw stdout/stderr, including the scripts' complete summary lines:
+
+- [Setup](../repro/results-v1.37/setup.txt)
+- [Finding #2 reproduction](../repro/results-v1.37/repro-finding2-roundup.txt)
+- [Busy-loop controls (all cases)](../repro/results-v1.37/control-busy-loop.txt)
+- [Rate-limit controls (0, 10, 40 volumes)](../repro/results-v1.37/control-rate-limit.txt)
+- [Server/kubelet versions, image IDs, and checksum verification](../repro/results-v1.37/versions.txt)
+
+### Finding #2: capacity round-up
+
+Both PVCs expanded `100Mi -> 200Mi`, while the proxy rounded
+`ControllerExpandVolume` to `300Mi` (`314572800` bytes):
+
+| Case | `NodeExpansionRequired` | PVC request | PVC capacity | PVC `allocatedResources.storage` | PV capacity | Quota used / hard |
+|---|---|---:|---:|---:|---:|---:|
+| 2a | `false` | `200Mi` | `300Mi` | `200Mi` | `300Mi` | `200Mi` / `500Mi` |
+| 2b | `true` | `200Mi` | `200Mi` | `200Mi` | `300Mi` | `200Mi` / `500Mi` |
+
+`allocatedResourceStatuses` was cleared in both cases. For 2b, the proxy
+logged `NodeExpandVolume reqBytes=209715200` (`200Mi`) despite the controller's
+`314572800`-byte response. The reproduction script's initial 5 s sample
+recorded the hostpath `volume_fs_resize` counter increasing from **75 to 125**
+(+50); this is an aggregate counter, not a separate measurement of each PVC.
+The isolated controls below establish the sustained rate for both round-up
+variants independently.
+
+### Busy-loop controls (same measurements as section 4)
+
+Each case ran alone, with a 30 s measurement window and no script-issued
+PVC GETs within that window. Every PVC was RWO and expanded `100Mi -> 200Mi`
+unless stated.
+
+| Case | Setup | PVC after settling | `volume_fs_resize` | `GET pvc` |
+|---|---|---|---:|---:|
+| B0 | idle cluster | — | +0 (0.0/s) | +0 (0.0/s) |
+| C1 | rwx-repro driver, node expansion succeeds | `cap=200Mi`, status cleared | +0 (0.0/s) | +0 (0.0/s) |
+| C2 | rwx-repro driver, single node, `NodeExpandVolume` → `InvalidArgument` | `cap=100Mi`, `NodeResizePending` at both snapshots | +2 (0.1/s) | +2 (0.1/s) |
+| C3 | hostpath + proxy, **no round-up**, node expansion | `cap=200Mi`, `pv=200Mi`, status cleared | +0 (0.0/s) | +0 (0.0/s) |
+| C4 | hostpath + proxy, round-up +100Mi, node expansion (**Finding #2b**) | `cap=200Mi`, `pv=300Mi` | +300 (10.0/s) | +301 (10.0/s) |
+| C5 | hostpath + proxy, round-up +100Mi, controller-only (**Finding #2a**) | `cap=300Mi`, `pv=300Mi`, `alloc=200Mi` | +300 (10.0/s) | +300 (10.0/s) |
+| F1 | **Finding #1**: RWX, `worker2` succeeds, then `worker` fails | `cap=200Mi`, `NodeResizeInfeasible` | +300 (10.0/s) | +300 (10.0/s) |
+
+C2's injected node expansion failures occurred at `19:18:47`, `19:18:52`,
+`19:18:57`, `19:19:03`, `19:19:11`, `19:19:23`, and `19:19:43`, showing
+backoff rather than the 10 Hz loop. C4's two counters differ by one request
+in this window; the table preserves the measured counts without equating them.
+
+### Kubelet API rate-limit controls (same measurements as section 5)
+
+The kubelet configuration did not set `kubeAPIQPS` or `kubeAPIBurst`, so
+these tests used the defaults **50 / 100**. Each row uses a 30 s counter
+window and mean create → Ready latency across 5 pause pods per node.
+
+| Looping volumes | `GET pvc` at API server | Kubelet requests | Mean rate limiter wait | Pod start, looping node | Pod start, control node |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 0.0/s | 0.0/s | 0.0 ms | 0.60 s | 0.58 s |
+| 10 | 50.9/s | 50.9/s | 145.1 ms | 1.62 s | 0.60 s |
+| 40 | 50.9/s | 50.8/s | 744.1 ms | 4.00 s | 0.87 s |
+
+The behavior matches v1.34.11: Finding #2 still leaves `allocatedResources`
+and quota at `200Mi` for a `300Mi` PV, leaves PVC capacity at `200Mi` when
+node expansion is required, and produces approximately 10 resize operations
+and PVC GETs per second per affected volume in both round-up variants.
+The rate-limit side effect also matches: traffic saturates near 50 QPS,
+limiter wait grows with volume count, and pod startup slows on the looping
+node relative to its baseline and the control node.
